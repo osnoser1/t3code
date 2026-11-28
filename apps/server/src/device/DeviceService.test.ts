@@ -815,37 +815,49 @@ it.effect.each([
 );
 
 it.effect.each(["ios", "android"] as const)(
-  "retires an open %s session when discovery confirms the device stopped",
+  "publishes the removal of an externally stopped %s device without a list request",
   (platform) =>
     Effect.gen(function* () {
-      const { service, devices, discoveryErrors } = yield* fixture();
-      const device = {
-        id: DeviceId.make("stopped-phone"),
-        name: "Stopped phone",
-        platform,
+      const { service, devices, discoveryErrors, endDevice, requests } = yield* fixture();
+      const simulator = {
+        id: DeviceId.make("iphone"),
+        name: "iPhone",
+        platform: "ios",
         version: "test",
         booted: true,
         physical: false,
-      };
-      devices.push(device);
+      } as const;
+      if (platform === "ios") devices.push(simulator);
       yield* service.configure({ enabled: true });
       const threadId = ThreadId.make("externally-stopped");
-      yield* service.open({ threadId, deviceId: device.id, platform });
-      expect((yield* service.state).sessions).toHaveLength(1);
-      devices[0] = { ...device, booted: false };
+      const session = yield* service.open({
+        threadId,
+        deviceId: platform === "ios" ? simulator.id : "Pixel_API_35",
+        platform,
+      });
+      const updates = yield* service.subscribe;
+      yield* TestClock.adjust("5 seconds");
+      expect(yield* PubSub.takeUpTo(updates, Number.POSITIVE_INFINITY)).toEqual([]);
+      expect(yield* service.sessionsForThread(threadId)).toEqual([session]);
       if (platform === "ios") {
         devices.length = 0;
         yield* Ref.set(discoveryErrors, [{ message: simctlMessage }]);
-        yield* service.list;
-        expect((yield* service.state).sessions).toHaveLength(1);
+        yield* TestClock.adjust("5 seconds");
+        expect(yield* service.sessionsForThread(threadId)).toEqual([session]);
         yield* Ref.set(discoveryErrors, []);
-        devices.push({ ...device, booted: false });
+        devices.push({ ...simulator, booted: false });
+      } else {
+        endDevice();
       }
-      yield* service.list;
-      expect((yield* service.state).sessions).toEqual([]);
-      expect((yield* service.state).devices.find((entry) => entry.id === device.id)?.booted).toBe(
-        false,
+      yield* TestClock.adjust("5 seconds");
+      const published = yield* PubSub.takeUpTo(updates, Number.POSITIVE_INFINITY);
+      expect(published.map((state) => state.sessions)).toEqual([[]]);
+      expect(published[0]?.devices).toContainEqual(
+        expect.objectContaining({ platform, booted: false }),
       );
+      const requestCount = requests.length;
+      yield* TestClock.adjust("10 seconds");
+      expect(requests).toHaveLength(requestCount);
     }).pipe(Effect.scoped),
 );
 

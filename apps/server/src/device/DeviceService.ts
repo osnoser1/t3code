@@ -60,6 +60,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
@@ -85,6 +86,8 @@ import * as Exit from "effect/Exit";
 import * as LocalDeviceHost from "./LocalDeviceHost.ts";
 
 export const DEVICE_HUB_ROUTE_PREFIX = "/api/device-hub";
+
+const SESSION_POLL_INTERVAL = "5 seconds";
 
 const isSshCommandError = Schema.is(SshCommandError);
 
@@ -328,6 +331,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
     },
   });
 
+  const runningSessionDevices = new WeakMap<DeviceSession, DeviceSummary>();
   const launcherLock = yield* Semaphore.make(1);
   /** Launchers bound since startup, by agent-device session. */
   const boundLaunchers = new Map<string, string>();
@@ -569,59 +573,68 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
     };
   });
 
-  const refresh = Effect.fn("DeviceService.refresh")(function* (ready: DeviceReadiness) {
+  const refresh = Effect.fn("DeviceService.refresh")(function* (
+    ready: DeviceReadiness,
+    onlyOnRetirement = false,
+  ) {
     const host = hosts.get(ready.hostId);
-    // A session opened while the listing ran is on a device the listing could
-    // not have seen yet; only sessions from before it can be pruned by it.
-    const sessionKey = (session: DeviceSession) =>
-      `${session.hostId}\u0000${session.deviceId}\u0000${session.threadId}\u0000${session.openedAt}`;
-    const before = new Set((yield* SynchronizedRef.get(stateRef)).state.sessions.map(sessionKey));
+    // Discovery can finish after a session has been reopened on the same device.
+    const before = new Set((yield* SynchronizedRef.get(stateRef)).state.sessions);
     const { devices, detail, androidDiscoveryIncomplete, incompletePlatforms } =
       yield* fetchDevices(ready);
     const hostSummaries = yield* Effect.forEach(hosts.values(), (host) => host.summary);
     return yield* lifecycleLock.withPermit(
       Effect.gen(function* () {
+        const { state } = yield* SynchronizedRef.get(stateRef);
         if (!(yield* readDeviceSettings).enabled || !host || hosts.get(ready.hostId) !== host)
-          return (yield* SynchronizedRef.get(stateRef)).state;
+          return state;
+        const retired = new Set(
+          state.sessions.filter((session) => {
+            if (
+              session.hostId !== ready.hostId ||
+              !before.has(session) ||
+              incompletePlatforms.includes(session.platform) ||
+              (session.platform === "android" && androidDiscoveryIncomplete)
+            )
+              return false;
+            const openedDevice = runningSessionDevices.get(session);
+            // Android AVDs are listed by name once their running serial is gone.
+            const avdName =
+              !ready.devices.endsDevices &&
+              openedDevice?.platform === "android" &&
+              !openedDevice.physical
+                ? openedDevice.name
+                : undefined;
+            const device = devices.find(
+              (device) =>
+                device.platform === session.platform &&
+                (avdName === undefined
+                  ? device.id === session.deviceId
+                  : !device.physical && device.name === avdName),
+            );
+            return device
+              ? openedDevice !== undefined && !device.booted
+              : ready.devices.endsDevices === true;
+          }),
+        );
+        if (onlyOnRetirement && retired.size === 0) return state;
         if (detail && (incompletePlatforms.length > 0 || androidDiscoveryIncomplete))
           discoveryDetails.set(ready.hostId, detail);
         else discoveryDetails.delete(ready.hostId);
-        return yield* publish((state) => ({
-          ...state,
+        return yield* publish((current) => ({
+          ...current,
           hosts: hostSummaries,
           ...(ready.hostId === LOCAL_DEVICE_HOST_ID ? { hostStatusDetail: detail } : {}),
           devices: [
-            ...state.devices.filter(
+            ...current.devices.filter(
               (device) =>
                 device.hostId !== ready.hostId || incompletePlatforms.includes(device.platform),
             ),
             ...devices.filter((device) => !incompletePlatforms.includes(device.platform)),
           ],
-          sessions: state.sessions.filter((session) => {
-            if (
-              session.hostId !== ready.hostId ||
-              !before.has(sessionKey(session)) ||
-              incompletePlatforms.includes(session.platform) ||
-              (session.platform === "android" && androidDiscoveryIncomplete)
-            )
-              return true;
-            const previous = state.devices.find(
-              (device) => device.hostId === session.hostId && device.id === session.deviceId,
-            );
-            const device = devices.find(
-              (device) =>
-                device.id === session.deviceId ||
-                (session.platform === "android" &&
-                  previous &&
-                  !previous.physical &&
-                  !device.physical &&
-                  device.platform === "android" &&
-                  device.name === previous.name),
-            );
-            return device ? device.booted : !ready.devices.endsDevices;
-          }),
+          sessions: current.sessions.filter((session) => !retired.has(session)),
           hostStatuses: {
-            ...state.hostStatuses,
+            ...current.hostStatuses,
             [ready.hostId]: {
               status: "ready",
               ...(detail ? { detail } : {}),
@@ -631,6 +644,26 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
           },
         }));
       }),
+    );
+  });
+
+  const pollRunningSessions = Effect.fn("DeviceService.pollRunningSessions")(function* () {
+    const { state } = yield* SynchronizedRef.get(stateRef);
+    const activeHosts = new Set<DeviceHostId>();
+    for (const session of state.sessions) {
+      if (runningSessionDevices.has(session)) activeHosts.add(session.hostId);
+    }
+    yield* Effect.forEach(
+      activeHosts,
+      (hostId) =>
+        Effect.gen(function* () {
+          const host = hosts.get(hostId);
+          const ready = yield* currentReadiness(hostId);
+          if (ready && hosts.get(hostId) === host && !ready.devices.endsDevices) {
+            yield* refresh(ready, true);
+          }
+        }).pipe(Effect.catch((error) => Effect.logDebug("Could not check running devices", error))),
+      { concurrency: 4, discard: true },
     );
   });
 
@@ -864,6 +897,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
         platform: device.platform,
         openedAt,
       };
+      if (device.booted) runningSessionDevices.set(session, device);
       yield* lifecycleLock.withPermit(
         Effect.gen(function* () {
           if (!(yield* readDeviceSettings).enabled)
@@ -1106,6 +1140,10 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
 
   // Sessions live in memory, so this removes every launcher a previous run left behind.
   yield* pruneLaunchers;
+  yield* pollRunningSessions().pipe(
+    Effect.repeat(Schedule.spaced(SESSION_POLL_INTERVAL)),
+    Effect.forkScoped,
+  );
 
   return {
     ...DeviceService.of({
