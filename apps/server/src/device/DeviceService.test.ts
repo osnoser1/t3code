@@ -757,15 +757,27 @@ it.effect("publishes boot progress and does not restore sessions after support i
 );
 
 it.effect.each([
-  { case: "drops it on a host that ends devices itself", endsDevices: true, kept: 0 },
   {
-    case: "keeps it on a host that can miss a device for one listing",
+    case: "drops it on a host that ends devices itself",
+    endsDevices: true,
+    kept: 0,
+    absent: false,
+  },
+  {
+    case: "keeps it when a device is temporarily absent",
     endsDevices: false,
     kept: 1,
+    absent: true,
   },
-])("when a host stops listing a session's device, $case", ({ endsDevices, kept }) =>
+  {
+    case: "drops it when a running Android id becomes a stopped AVD name",
+    endsDevices: false,
+    kept: 0,
+    absent: false,
+  },
+])("when a host stops listing a session's device, $case", ({ endsDevices, kept, absent }) =>
   Effect.gen(function* () {
-    const { service, endDevice } = yield* fixture(
+    const { service, endDevice, devices } = yield* fixture(
       Effect.void,
       undefined,
       false,
@@ -776,14 +788,65 @@ it.effect.each([
     );
     yield* service.configure({ enabled: true });
     const threadId = ThreadId.make("ended-by-host");
-    yield* service.open({ threadId, deviceId: "Pixel_API_35", platform: "android" });
+    if (absent) {
+      devices.push({
+        id: "temporary",
+        name: "Temporary",
+        platform: "android",
+        version: "test",
+        booted: true,
+        physical: true,
+      });
+      yield* service.list;
+    }
+    yield* service.open({
+      threadId,
+      deviceId: absent ? "temporary" : "Pixel_API_35",
+      platform: "android",
+    });
     expect((yield* service.state).sessions.map((session) => session.deviceId)).toEqual([
-      "emulator-5554",
+      absent ? "temporary" : "emulator-5554",
     ]);
+    devices.length = 0;
     endDevice();
     yield* service.list;
     expect((yield* service.state).sessions).toHaveLength(kept);
   }).pipe(Effect.scoped),
+);
+
+it.effect.each(["ios", "android"] as const)(
+  "retires an open %s session when discovery confirms the device stopped",
+  (platform) =>
+    Effect.gen(function* () {
+      const { service, devices, discoveryErrors } = yield* fixture();
+      const device = {
+        id: DeviceId.make("stopped-phone"),
+        name: "Stopped phone",
+        platform,
+        version: "test",
+        booted: true,
+        physical: false,
+      };
+      devices.push(device);
+      yield* service.configure({ enabled: true });
+      const threadId = ThreadId.make("externally-stopped");
+      yield* service.open({ threadId, deviceId: device.id, platform });
+      expect((yield* service.state).sessions).toHaveLength(1);
+      devices[0] = { ...device, booted: false };
+      if (platform === "ios") {
+        devices.length = 0;
+        yield* Ref.set(discoveryErrors, [{ message: simctlMessage }]);
+        yield* service.list;
+        expect((yield* service.state).sessions).toHaveLength(1);
+        yield* Ref.set(discoveryErrors, []);
+        devices.push({ ...device, booted: false });
+      }
+      yield* service.list;
+      expect((yield* service.state).sessions).toEqual([]);
+      expect((yield* service.state).devices.find((entry) => entry.id === device.id)?.booted).toBe(
+        false,
+      );
+    }).pipe(Effect.scoped),
 );
 
 describe("device discovery after server restart", () => {

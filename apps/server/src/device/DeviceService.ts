@@ -597,17 +597,29 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
             ),
             ...devices.filter((device) => !incompletePlatforms.includes(device.platform)),
           ],
-          // A host that ends devices itself (EAS stops sessions at their limits)
-          // leaves sessions on devices it no longer lists with nothing to stream.
-          // Other hosts can miss a device for one listing, so theirs stay.
-          sessions: ready.devices.endsDevices
-            ? state.sessions.filter(
-                (session) =>
-                  session.hostId !== ready.hostId ||
-                  !before.has(sessionKey(session)) ||
-                  devices.some((device) => device.id === session.deviceId),
-              )
-            : state.sessions,
+          sessions: state.sessions.filter((session) => {
+            if (
+              session.hostId !== ready.hostId ||
+              !before.has(sessionKey(session)) ||
+              incompletePlatforms.includes(session.platform) ||
+              (session.platform === "android" && androidDiscoveryIncomplete)
+            )
+              return true;
+            const previous = state.devices.find(
+              (device) => device.hostId === session.hostId && device.id === session.deviceId,
+            );
+            const device = devices.find(
+              (device) =>
+                device.id === session.deviceId ||
+                (session.platform === "android" &&
+                  previous &&
+                  !previous.physical &&
+                  !device.physical &&
+                  device.platform === "android" &&
+                  device.name === previous.name),
+            );
+            return device ? device.booted : !ready.devices.endsDevices;
+          }),
           hostStatuses: {
             ...state.hostStatuses,
             [ready.hostId]: {
